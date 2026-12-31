@@ -57,6 +57,7 @@ function createMockContext(overrides?: Partial<ExtensionContext>) {
     content: [{ type: "text", text: "Generated Title" }],
     stopReason: "stop",
   });
+  const setTitle = vi.fn();
   const ctx = {
     cwd: "/tmp/project",
     hasUI: false,
@@ -65,12 +66,13 @@ function createMockContext(overrides?: Partial<ExtensionContext>) {
     },
     model: createModel(),
     modelRegistry: { complete },
+    ui: { setTitle },
     signal: undefined,
     ...overrides,
   } as unknown as Partial<ExtensionContext> & {
     modelRegistry: { complete: ReturnType<typeof vi.fn> };
   };
-  return { ctx, complete };
+  return { ctx, complete, setTitle };
 }
 
 const inputEvent = (text: string, source = "interactive") => ({ text, source });
@@ -91,7 +93,7 @@ describe("sessionTitleExtension", () => {
 
   it("generates a title through modelRegistry.complete with the session id", async () => {
     const { pi, handlers } = createMockPi();
-    const { ctx, complete } = createMockContext();
+    const { ctx, complete, setTitle } = createMockContext();
     sessionTitleExtension(pi);
 
     await handlers["input"](inputEvent("Explain why the sky is blue"), ctx);
@@ -104,6 +106,34 @@ describe("sessionTitleExtension", () => {
     expect(prompt).toContain("/tmp/project");
     expect(options).toMatchObject({ sessionId: "session-123", maxTokens: 400 });
     expect(pi.setSessionName).toHaveBeenCalledWith("Generated Title");
+    expect(setTitle).toHaveBeenCalledWith("Generated Title - project");
+  });
+
+  it("sets a prefix-free terminal title when the session name changes", async () => {
+    const { pi, handlers } = createMockPi();
+    const { ctx, setTitle } = createMockContext();
+    sessionTitleExtension(pi);
+
+    await handlers["session_info_changed"]({ type: "session_info_changed", name: "Renamed" }, ctx);
+
+    expect(setTitle).toHaveBeenCalledWith("Renamed - project");
+  });
+
+  it("reapplies the prefix-free title for an existing session after session_start", async () => {
+    vi.useFakeTimers();
+    try {
+      const { pi, handlers } = createMockPi();
+      const { ctx, setTitle } = createMockContext();
+      vi.mocked(pi.getSessionName).mockReturnValue("Existing");
+      sessionTitleExtension(pi);
+
+      await handlers["session_start"]({ type: "session_start", reason: "resume" }, ctx);
+      await vi.runAllTimersAsync();
+
+      expect(setTitle).toHaveBeenCalledWith("Existing - project");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sanitizes quotes, newlines, and length", async () => {

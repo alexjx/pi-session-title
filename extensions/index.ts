@@ -92,6 +92,22 @@ function sanitizeTitle(title: string): string {
     .slice(0, MAX_TITLE_LENGTH);
 }
 
+function formatTerminalTitle(sessionName: string, cwd: string): string {
+  const cwdBasename = path.basename(cwd);
+  return cwdBasename ? `${sessionName} - ${cwdBasename}` : sessionName;
+}
+
+function applyTerminalTitle(ctx: ExtensionContext, sessionName: string | undefined): void {
+  if (!sessionName) {
+    return;
+  }
+  const setTitle = ctx.ui?.setTitle;
+  if (typeof setTitle !== "function") {
+    return;
+  }
+  setTitle(formatTerminalTitle(sessionName, ctx.cwd));
+}
+
 function isPromptTitleCandidate(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) {
@@ -246,6 +262,7 @@ export default function sessionTitleExtension(pi: ExtensionAPI) {
     }
 
     if (canNameSession && pi.getSessionName()) {
+      applyTerminalTitle(ctx, pi.getSessionName());
       titleSettled = true;
       return Promise.resolve();
     }
@@ -283,6 +300,7 @@ export default function sessionTitleExtension(pi: ExtensionAPI) {
           if (!pi.getSessionName()) {
             pi.setSessionName(sanitized);
           }
+          applyTerminalTitle(ctx, pi.getSessionName() ?? sanitized);
           titleSettled = true;
           return;
         }
@@ -334,12 +352,26 @@ export default function sessionTitleExtension(pi: ExtensionAPI) {
     await maybeGenerateTitle(prompt, ctx);
   });
 
-  pi.on("session_start", async () => {
+  pi.on("session_info_changed", async (event, ctx) => {
+    applyTerminalTitle(ctx, event.name);
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
     sessionGenerationId++;
     titleSettled = false;
     attempts = 0;
     firstMessage = null;
     sawInteractiveInput = false;
     generation = null;
+
+    const existingName = canNameSession ? pi.getSessionName() : undefined;
+    if (existingName) {
+      // Pi applies its prefixed terminal title after session_start; defer past it.
+      setTimeout(() => {
+        if (canNameSession && pi.getSessionName() === existingName) {
+          applyTerminalTitle(ctx, existingName);
+        }
+      }, 0);
+    }
   });
 }

@@ -19,6 +19,8 @@ Fork of [djdembeck/pi-session-title](https://github.com/djdembeck/pi-session-tit
   instead of settling permanently on the first empty result.
 - Interactive sessions generate the title in the background so the first prompt
   is not blocked. Print and JSON modes await the title before exiting.
+- Sets the terminal title for named sessions without pi's `π - ` prefix
+  (`<title> - <cwd>`).
 - Targets `@earendil-works/pi-coding-agent` only (no oh-my-pi support).
 
 ## Install
