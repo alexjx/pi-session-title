@@ -1,5 +1,21 @@
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import type { complete as completeFn, Model } from "@oh-my-pi/pi-ai";
+/**
+ * Auto-generates a session title from the first prompt and stores it with
+ * pi.setSessionName(), so sessions show a short name in `/resume`.
+ *
+ * Fork of https://github.com/djdembeck/pi-session-title (MIT).
+ *
+ * Differences from upstream 1.1.0:
+ * - Generates the title through ctx.modelRegistry.complete(), which resolves
+ *   authentication, dynamic headers, and OpenCode's required x-opencode-session
+ *   header. Upstream called pi-ai compat complete() without a session id, which
+ *   fails with HTTP 400 MissingSessionID on opencode-go and yields no title.
+ * - Default max output tokens raised from 30 to 400: reasoning models spend the
+ *   first output tokens on reasoning and return no text at a 30-token budget.
+ * - Empty or failed attempts retry once on the next prompt before giving up.
+ * - Interactive sessions (ctx.hasUI) generate in the background so the first
+ *   prompt is not blocked; print/JSON modes await the title before exit.
+ */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -11,38 +27,22 @@ Working directory: {{cwd}}
 Respond with ONLY the title, no quotes or punctuation.`;
 
 const DEFAULT_MAX_INPUT = 2000;
-const DEFAULT_MAX_TOKENS = 30;
+const DEFAULT_MAX_TOKENS = 400;
+const MAX_ATTEMPTS = 2;
+const MAX_TITLE_LENGTH = 72;
+
+interface TitleConfig {
+  templatePath?: string;
+  maxInputLength: number;
+  maxOutputTokens: number;
+  enabled: boolean;
+}
 
 interface TemplateContext {
   firstMessage: string;
   cwd: string;
   timestamp: string;
   [key: string]: string;
-}
-
-interface TitleConfig {
-  templatePath?: string;
-  maxInputLength?: number;
-  maxOutputTokens?: number;
-  enabled?: boolean;
-}
-
-type CompletionModel = NonNullable<ExtensionContext["model"]>;
-
-type SessionNameCapableApi = ExtensionAPI & {
-  getSessionName?: () => string | undefined;
-  setSessionName?: (name: string, source?: "auto" | "user") => void | Promise<void>;
-};
-
-interface SessionNameApi {
-  available: boolean;
-  get: () => string | undefined;
-  set: (name: string, source?: "auto" | "user") => Promise<void>;
-}
-
-interface ResolvedAuth {
-  apiKey: string;
-  headers?: Record<string, string>;
 }
 
 const PROJECT_TEMPLATE_PATHS = [
@@ -60,7 +60,7 @@ function validatePositiveInteger(value: unknown, defaultValue: number): number {
   return Number.isFinite(num) && Number.isInteger(num) && num > 0 ? num : defaultValue;
 }
 
-function createConfigFromEnv(): TitleConfig {
+function loadConfig(): TitleConfig {
   return {
     templatePath: process.env.PI_TITLE_TEMPLATE,
     maxInputLength: validatePositiveInteger(
@@ -75,28 +75,7 @@ function createConfigFromEnv(): TitleConfig {
   };
 }
 
-function createSessionNameApi(pi: ExtensionAPI): SessionNameApi {
-  const api = pi as SessionNameCapableApi;
-  const getSessionName = typeof api.getSessionName === "function"
-    ? api.getSessionName.bind(api)
-    : undefined;
-  const setSessionName = typeof api.setSessionName === "function"
-    ? api.setSessionName.bind(api)
-    : undefined;
-
-  return {
-    available: getSessionName !== undefined && setSessionName !== undefined,
-    get: () => getSessionName?.() ?? undefined,
-    set: async (name: string, source: "auto" | "user" = "auto") => {
-      if (!setSessionName) {
-        return;
-      }
-      await setSessionName(name, source);
-    },
-  };
-}
-
-function simpleTemplate(template: string, context: TemplateContext): string {
+function renderTemplate(template: string, context: TemplateContext): string {
   return template.replace(/\{\{(\w+)\}\}/g, (match, key) => {
     if (key in context) {
       return context[key];
@@ -105,19 +84,12 @@ function simpleTemplate(template: string, context: TemplateContext): string {
   });
 }
 
-function renderTemplate(
-  template: string,
-  context: { firstMessage: string; cwd: string; timestamp: string },
-): string {
-  return simpleTemplate(template, context);
-}
-
 function sanitizeTitle(title: string): string {
   return title
     .trim()
     .replace(/^["']|["']$/g, "")
-    .replace(/\n+/g, " ")
-    .slice(0, 72);
+    .replace(/\s+/g, " ")
+    .slice(0, MAX_TITLE_LENGTH);
 }
 
 function isPromptTitleCandidate(text: string): boolean {
@@ -163,155 +135,11 @@ async function resolveTemplatePath(cwd: string, customPath?: string): Promise<st
   return null;
 }
 
-async function loadTemplate(templatePath: string): Promise<string> {
-  return fs.promises.readFile(templatePath, "utf-8");
-}
-
-/**
- * Resolve API key and headers for a model, supporting both pi-mono and oh-my-pi runtimes.
- * - pi-mono: getApiKeyAndHeaders(model) → { ok, apiKey?, headers? }
- * - oh-my-pi: getApiKey(model, sessionId?) → string | undefined
- *
- * Note: oh-my-pi ModelRegistry.getApiKey returns "N/A" (kNoAuth) for keyless providers.
- * We filter this out since "N/A" is not a valid API key for calling complete().
- */
-const K_NO_AUTH = "N/A";
-
-function isAuthenticated(apiKey: string | undefined | null): apiKey is string {
-  return Boolean(apiKey) && apiKey !== K_NO_AUTH;
-}
-
-async function resolveModelAuth(
-  modelRegistry: ExtensionContext["modelRegistry"],
-  model: CompletionModel,
-  sessionId?: string,
-): Promise<ResolvedAuth | undefined> {
-  const registry = modelRegistry as ExtensionContext["modelRegistry"] & {
-    getApiKeyAndHeaders?: (model: CompletionModel) => Promise<{ ok: boolean; apiKey?: string; headers?: Record<string, string>; error?: string }>;
-    getApiKey?: (model: CompletionModel, sessionId?: string) => Promise<string | undefined>;
-  };
-
-  // Prefer getApiKeyAndHeaders (pi-mono) which includes dynamic auth headers
-  if (typeof registry.getApiKeyAndHeaders === "function") {
-    const result = await registry.getApiKeyAndHeaders(model);
-    if (result.ok && isAuthenticated(result.apiKey)) {
-      return { apiKey: result.apiKey, headers: { ...model.headers, ...result.headers } };
-    }
-    return undefined;
-  }
-
-  // Fall back to getApiKey (oh-my-pi)
-  if (typeof registry.getApiKey === "function") {
-    const apiKey = await registry.getApiKey(model, sessionId);
-    if (isAuthenticated(apiKey)) {
-      return { apiKey, headers: model.headers };
-    }
-    return undefined;
-  }
-
-  return undefined;
-}
-async function generateTitle(options: {
-  model: CompletionModel;
-  apiKey: string;
-  headers?: Record<string, string>;
-  template: string;
-  context: {
-    firstMessage: string;
-    cwd: string;
-    timestamp: string;
-  };
-  maxTokens: number;
-  signal?: AbortSignal;
-}): Promise<string> {
-  const { model, apiKey, headers, template, context, maxTokens, signal } = options;
-  const prompt = renderTemplate(template, context);
-
-  try {
-    // Try @oh-my-pi/pi-ai first (oh-my-pi binary), then fall back to @mariozechner/pi-ai (opencode)
-    let complete: typeof completeFn;
-    try {
-      const piAi = await import("@oh-my-pi/pi-ai");
-      complete = piAi.complete as typeof completeFn;
-    } catch (error) {
-      // Only catch module-not-found errors; re-throw actual package errors
-      if (
-        error instanceof Error && (
-          error.message?.includes("Cannot find package") ||
-          (error as any).code === "ERR_MODULE_NOT_FOUND" ||
-          (error as any).code === "MODULE_NOT_FOUND"
-        )
-      ) {
-        const piAi = await import("@mariozechner/pi-ai");
-        complete = piAi.complete as typeof completeFn;
-      } else {
-        throw error;
-      }
-    }
-
-    if (typeof complete !== "function") {
-      console.error("complete is not a function from pi-ai");
-      return "";
-    }
-
-    const response = await complete(
-      model as Model,
-      {
-        messages: [{
-          role: "user",
-          content: [{ type: "text", text: prompt }],
-          timestamp: Date.now(),
-        }],
-      },
-      {
-        apiKey,
-        headers,
-        maxTokens,
-        signal,
-      },
-    );
-
-    const textContent = response.content.find(
-      (c: { type: string }) => c.type === "text",
-    ) as { type: "text"; text: string } | undefined;
-    if (textContent) {
-      return textContent.text;
-    }
-
-    // Fallback: extract title from thinking content when model only returns reasoning
-    const thinkingContent = response.content.find(
-      (c: { type: string }) => c.type === "thinking",
-    ) as { type: "thinking"; thinking: string } | undefined;
-    if (thinkingContent) {
-      const titleLine = extractTitleFromThinking(thinkingContent.thinking);
-      if (titleLine) {
-        return titleLine;
-      }
-    }
-
-    return "";
-  } catch (error) {
-    if (
-      error instanceof Error && (
-        error.message?.includes("Cannot find package") ||
-        (error as any).code === "ERR_MODULE_NOT_FOUND" ||
-        (error as any).code === "MODULE_NOT_FOUND"
-      )
-    ) {
-      // pi-ai not installed — skip gracefully without noise
-      return "";
-    }
-    console.error("Error calling complete:", error);
-    return "";
-  }
-}
-
 /**
  * Extract a plausible title from thinking/reasoning content by filtering
  * out common reasoning patterns and returning the first substantive line.
  */
 function extractTitleFromThinking(thinking: string): string | null {
-  // Lines that are clearly meta-reasoning, not title candidates
   const metaPrefixes = [
     "we are", "according to", "let me", "i need to",
     "the user wants", "the user asked", "the user is",
@@ -330,126 +158,151 @@ function extractTitleFromThinking(thinking: string): string | null {
       return !metaPrefixes.some(prefix => lower.startsWith(prefix));
     });
 
-  if (lines.length > 0) {
-    return lines[0];
+  return lines.length > 0 ? lines[0] : null;
+}
+
+async function requestTitle(ctx: ExtensionContext, firstMessage: string, config: TitleConfig): Promise<string> {
+  const model = ctx.model;
+  if (!model) {
+    return "";
   }
-  return null;
+
+  const cwd = ctx.cwd;
+  let template = DEFAULT_TITLE_PROMPT;
+
+  const templatePath = await resolveTemplatePath(cwd, config.templatePath);
+  if (templatePath) {
+    try {
+      template = await fs.promises.readFile(templatePath, "utf-8");
+    } catch (error) {
+      console.error(`Failed to load template from ${templatePath}, using default:`, error);
+    }
+  }
+
+  const prompt = renderTemplate(template, {
+    firstMessage: firstMessage.slice(0, config.maxInputLength),
+    cwd,
+    timestamp: new Date().toISOString(),
+  });
+
+  let response;
+  try {
+    response = await ctx.modelRegistry.complete(
+      model,
+      {
+        messages: [{
+          role: "user",
+          content: [{ type: "text", text: prompt }],
+          timestamp: Date.now(),
+        }],
+      },
+      {
+        maxTokens: config.maxOutputTokens,
+        sessionId: ctx.sessionManager?.getSessionId(),
+        signal: ctx.signal,
+      },
+    );
+  } catch (error) {
+    console.error("[session-title] title request failed:", error);
+    return "";
+  }
+
+  if (response.stopReason === "error") {
+    console.error("[session-title] model error:", response.errorMessage ?? "unknown");
+    return "";
+  }
+
+  const textContent = response.content.find(
+    (c): c is { type: "text"; text: string } => c.type === "text",
+  );
+  if (textContent?.text) {
+    return textContent.text;
+  }
+
+  const thinkingContent = response.content.find(
+    (c): c is { type: "thinking"; thinking: string } => c.type === "thinking",
+  );
+  if (thinkingContent?.thinking) {
+    return extractTitleFromThinking(thinkingContent.thinking) ?? "";
+  }
+
+  return "";
 }
 
 export default function sessionTitleExtension(pi: ExtensionAPI) {
   let titleSettled = false;
+  let attempts = 0;
   let firstMessage: string | null = null;
   let sawInteractiveInput = false;
-  let generateTitlePromise: Promise<void> | null = null;
+  let generation: Promise<void> | null = null;
   let sessionGenerationId = 0;
-  const config = createConfigFromEnv();
-  const sessionNameApi = createSessionNameApi(pi);
+  const config = loadConfig();
 
-  const maybeGenerateTitle = async (message: string, ctx: ExtensionContext): Promise<void> => {
+  const canNameSession = typeof pi.getSessionName === "function" && typeof pi.setSessionName === "function";
+
+  const maybeGenerateTitle = (message: string, ctx: ExtensionContext): Promise<void> => {
     if (titleSettled) {
-      return;
+      return Promise.resolve();
     }
 
-    // Prevent concurrent generateTitle calls with a promise-based mutex.
-    // Set the promise eagerly (before async pre-work) to close the mutex gap.
-    if (generateTitlePromise) {
-      await generateTitlePromise;
-      return;
-    }
-
-    const existingName = sessionNameApi.get();
-    if (existingName) {
+    if (canNameSession && pi.getSessionName()) {
       titleSettled = true;
-      return;
+      return Promise.resolve();
     }
 
-    if (config.enabled === false || !sessionNameApi.available) {
+    if (config.enabled === false || !canNameSession) {
       titleSettled = true;
-      return;
+      return Promise.resolve();
     }
 
-    if (!isPromptTitleCandidate(message)) {
-      return;
+    if (generation) {
+      return generation;
+    }
+
+    if (!isPromptTitleCandidate(message) || !ctx.model) {
+      return Promise.resolve();
     }
 
     if (!firstMessage) {
       firstMessage = message.trim();
     }
 
-    const model = ctx.model;
-    if (!model) {
-      return;
-    }
     const capturedGenerationId = sessionGenerationId;
+    const capturedMessage = firstMessage;
+    attempts += 1;
 
-    generateTitlePromise = (async () => {
+    generation = (async () => {
       try {
-        const sessionId = ctx.sessionManager?.getSessionId();
-        const auth = await resolveModelAuth(ctx.modelRegistry, model, sessionId);
-        if (!auth?.apiKey) {
+        const title = await requestTitle(ctx, capturedMessage, config);
+        if (sessionGenerationId !== capturedGenerationId) {
           return;
         }
 
-        const cwd = ctx.cwd;
-        let template = DEFAULT_TITLE_PROMPT;
-
-        const templatePath = await resolveTemplatePath(cwd, config.templatePath);
-        if (templatePath) {
-          try {
-            template = await loadTemplate(templatePath);
-          } catch (error) {
-            console.error(`Failed to load template from ${templatePath}, using default:`, error);
+        const sanitized = sanitizeTitle(title);
+        if (sanitized) {
+          if (!pi.getSessionName()) {
+            pi.setSessionName(sanitized);
           }
-        }
-
-        if (sessionGenerationId !== capturedGenerationId) {
-          return;
-        }
-
-        const title = await generateTitle({
-          model,
-          apiKey: auth.apiKey,
-          headers: auth.headers,
-          template,
-          context: {
-            firstMessage: firstMessage!.slice(
-              0,
-              validatePositiveInteger(config.maxInputLength, DEFAULT_MAX_INPUT),
-            ),
-            cwd,
-            timestamp: new Date().toISOString(),
-          },
-          maxTokens: validatePositiveInteger(config.maxOutputTokens, DEFAULT_MAX_TOKENS),
-          signal: ctx.signal,
-        });
-
-        if (sessionGenerationId !== capturedGenerationId) {
-          return;
-        }
-
-        const sanitizedTitle = sanitizeTitle(title);
-        if (!sanitizedTitle) {
           titleSettled = true;
           return;
         }
 
-        if (!sessionNameApi.get()) {
-          await sessionNameApi.set(sanitizedTitle, "auto");
+        if (attempts >= MAX_ATTEMPTS) {
+          titleSettled = true;
         }
-        titleSettled = true;
+      } catch (error) {
+        console.error("[session-title] generation failed:", error);
+        if (attempts >= MAX_ATTEMPTS) {
+          titleSettled = true;
+        }
       } finally {
         if (sessionGenerationId === capturedGenerationId) {
-          generateTitlePromise = null;
+          generation = null;
         }
       }
     })();
 
-    try {
-      await generateTitlePromise;
-    } catch (error) {
-      console.error("Error in sessionTitleExtension:", error);
-      // Do NOT set titleSettled = true here — allow retries on transient errors
-    }
+    return generation;
   };
 
   pi.on("input", async (event, ctx) => {
@@ -458,22 +311,35 @@ export default function sessionTitleExtension(pi: ExtensionAPI) {
     }
     sawInteractiveInput = true;
 
-    await maybeGenerateTitle(event.text, ctx);
+    const pending = maybeGenerateTitle(event.text, ctx);
+    // Interactive: let the title arrive in the background. Print/JSON: finish first.
+    if (!ctx.hasUI) {
+      await pending;
+    }
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (sawInteractiveInput) {
+    const prompt = event.messageType === "user" ? event.prompt : undefined;
+    if (!prompt) {
       return;
     }
 
-    await maybeGenerateTitle(event.prompt, ctx);
+    if (sawInteractiveInput) {
+      if (!ctx.hasUI) {
+        await maybeGenerateTitle(prompt, ctx);
+      }
+      return;
+    }
+
+    await maybeGenerateTitle(prompt, ctx);
   });
 
   pi.on("session_start", async () => {
     sessionGenerationId++;
     titleSettled = false;
+    attempts = 0;
     firstMessage = null;
     sawInteractiveInput = false;
-    generateTitlePromise = null;
+    generation = null;
   });
 }

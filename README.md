@@ -1,72 +1,58 @@
 # pi-session-title
 
-Session-title extension for pi-compatible runtimes, including oh-my-pi.
+Auto-names each pi session from its first prompt and stores the name with
+`pi.setSessionName()`, so the session selector (`/resume`) shows a short title
+instead of the first message.
 
-It generates a concise session title from the first real prompt and persists it through the host extension API.
+Fork of [djdembeck/pi-session-title](https://github.com/djdembeck/pi-session-title)
+(MIT), updated for pi 1.12 and for providers that require session routing headers.
 
-## Installation
+## What this fork changes
 
-### npm (recommended)
+- Generates the title through `ctx.modelRegistry.complete()`. This resolves
+  authentication, dynamic headers, and OpenCode's required `x-opencode-session`
+  header. Upstream 1.1.0 called pi-ai compat `complete()` without a session id,
+  which fails with `400 MissingSessionID` on `opencode-go` and yields no title.
+- Default max output tokens is 400 instead of 30. Reasoning models spend the
+  first output tokens on reasoning; at 30 they return no text.
+- Failed or empty attempts retry once on the next prompt before giving up,
+  instead of settling permanently on the first empty result.
+- Interactive sessions generate the title in the background so the first prompt
+  is not blocked. Print and JSON modes await the title before exiting.
+- Targets `@earendil-works/pi-coding-agent` only (no oh-my-pi support).
 
-```bash
-npm install pi-session-title
+## Install
+
+```sh
+pi install git:github.com/alexjx/pi-session-title
 ```
 
-### Manual
+## Behavior
 
-```bash
-git clone https://github.com/djdembeck/pi-session-title.git ~/.omp/agent/extensions/pi-session-title
-cd ~/.omp/agent/extensions/pi-session-title
-npm install
-npm run build
-```
+For the first prompt-like input in a session the extension:
 
-## How it works
+1. Skips extension-sourced input and command-style input (`/`, `!`, `$`).
+2. Skips when the session already has a name (for example from `--name` or `/name`).
+3. Loads a prompt template if one exists.
+4. Asks the current session model for a title (max 6 words by default).
+5. Calls `pi.setSessionName(title)`.
 
-The extension registers two event handlers:
-- `input` — fires in interactive sessions for user-originated input
-- `before_agent_start` — fires for all prompts before the agent loop. The extension only uses it as a fallback when `input` never fires (e.g., non-interactive/print mode).
-
-For the first prompt-like input in a session it will:
-
-1. Skip extension-originated input and command-style input (`/`, `!`, `$`)
-2. Skip work when the session already has a name
-3. Load a prompt template if present
-4. Use the current session model to generate a title from the first prompt
-5. Call `setSessionName(title, "auto")` — auto-generated titles yield to user-renames (`/rename`)
-
-In oh-my-pi interactive mode, this timing matters: `input` handlers run before the built-in first-message auto-title check, so setting the name there prevents omp from generating a competing default title.
+Names are stored as `session_info` entries in the session file.
 
 ## Configuration
 
-The extension is configured with environment variables.
+Configured with environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
-| `PI_TITLE_ENABLED` | `true` | Enable or disable title generation |
+| `PI_TITLE_ENABLED` | `true` | Set to `false` to disable title generation |
 | `PI_TITLE_TEMPLATE` | unset | Custom template path, relative to cwd or absolute |
 | `PI_TITLE_MAX_INPUT` | `2000` | Maximum characters from the first prompt sent to the model |
-| `PI_TITLE_MAX_TOKENS` | `30` | Maximum tokens requested for the generated title |
+| `PI_TITLE_MAX_TOKENS` | `400` | Maximum output tokens requested for the title |
 
-Example:
+Template variables: `{{firstMessage}}`, `{{cwd}}`, `{{timestamp}}`.
 
-```bash
-export PI_TITLE_ENABLED=true
-export PI_TITLE_MAX_INPUT=1000
-export PI_TITLE_MAX_TOKENS=20
-```
-
-## Template variables
-
-Available template variables:
-
-- `{{firstMessage}}`
-- `{{cwd}}`
-- `{{timestamp}}`
-
-## Template discovery
-
-Templates are resolved in this order:
+Template discovery order:
 
 1. `PI_TITLE_TEMPLATE`
 2. `.pi/prompts/title.md`
@@ -75,31 +61,14 @@ Templates are resolved in this order:
 5. `~/.omp/agent/prompts/title.md`
 6. Built-in default template
 
-Example project template:
-
-```md
-Generate a short title (max 6 words) for a coding session.
-
-User request: {{firstMessage}}
-Project: {{cwd}}
-
-Respond with ONLY the title.
-```
-
-## Compatibility
-
-This package is typed against `@mariozechner/pi-coding-agent`. At runtime it needs a host that exposes `getSessionName()` / `setSessionName()` on the extension API. For title generation via the model, the function attempts to load `@oh-my-pi/pi-ai` first and falls back to `@mariozechner/pi-ai` if that import is unavailable. Title generation is only skipped (without error) when neither module is resolvable.
-The extension resolves API keys and request headers through both `getApiKeyAndHeaders` (pi-mono) and `getApiKey` (oh-my-pi) on the model registry, so it works across both runtime variants.
-
 ## Development
 
-```bash
+```sh
 npm install
 npm run typecheck
-npm run build
 npm test
 ```
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
